@@ -1,9 +1,17 @@
-//! Minimal SOCKS5 server (no auth) that bridges CONNECT requests to the WireGuard tunnel.
-use crate::Tunnel;
+//! Minimal SOCKS5 server that bridges CONNECT requests to the WireGuard tunnel.
+use crate::{Tunnel, TunnelStream};
 use anyhow::{bail, Result};
 use std::net::Ipv4Addr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Client handshake and upstream connect must both finish within this window.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Connections with no traffic in either direction for this long are closed.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Serve SOCKS5 on `listen` (e.g. "127.0.0.1:1080"), forwarding through `tun`.
 /// No authentication.
@@ -26,17 +34,46 @@ pub async fn bind(listen: &str) -> Result<TcpListener> {
 
 /// Serve SOCKS5 on a pre-bound listener with optional auth.
 pub async fn serve_on(tun: Tunnel, l: TcpListener, auth: Option<(String, String)>) -> Result<()> {
+    let mut accepting_failed = false;
     loop {
-        let (cli, _) = l.accept().await?;
+        let (cli, _) = match l.accept().await {
+            Ok(v) => {
+                if accepting_failed {
+                    tracing::info!("socks5 accept recovered");
+                    accepting_failed = false;
+                }
+                v
+            }
+            Err(e) => {
+                // Transient errors such as EMFILE/ENFILE/ECONNABORTED must not kill the listener.
+                if !accepting_failed {
+                    tracing::warn!("socks5 accept failed: {e}; retrying");
+                    accepting_failed = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let tun = tun.clone();
         let auth = auth.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(cli, tun, auth).await { tracing::debug!("socks5 conn: {e}"); }
+            if let Err(e) = handle(cli, tun, auth).await { tracing::debug!("socks5 conn: {e:#}"); }
         });
     }
 }
 
-async fn handle(mut cli: TcpStream, tun: Tunnel, auth: Option<(String, String)>) -> Result<()> {
+async fn handle(cli: TcpStream, tun: Tunnel, auth: Option<(String, String)>) -> Result<()> {
+    let (cli, upstream) = match tokio::time::timeout(SETUP_TIMEOUT, setup(cli, tun, auth)).await {
+        Ok(r) => r?,
+        Err(_) => {
+            tracing::warn!("socks5 setup timed out");
+            bail!("socks5 setup timed out");
+        }
+    };
+    relay(cli, upstream).await
+}
+
+async fn setup(mut cli: TcpStream, tun: Tunnel, auth: Option<(String, String)>) -> Result<(TcpStream, TunnelStream)> {
     // greeting
     let mut h = [0u8; 2];
     cli.read_exact(&mut h).await?;
@@ -81,11 +118,68 @@ async fn handle(mut cli: TcpStream, tun: Tunnel, auth: Option<(String, String)>)
         Err(e) => { cli.write_all(&[5, 4, 0, 1, 0,0,0,0, 0,0]).await?; return Err(e); }
     };
     cli.write_all(&[5, 0, 0, 1, 0,0,0,0, 0,0]).await?; // success
+    Ok((cli, upstream))
+}
 
-    let (mut cr, mut cw) = tokio::io::split(cli);
-    let (mut ur, mut uw) = tokio::io::split(upstream);
-    let a = tokio::io::copy(&mut cr, &mut uw);
-    let b = tokio::io::copy(&mut ur, &mut cw);
-    let _ = tokio::try_join!(a, b);
-    Ok(())
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+async fn copy_dir<R, W>(mut r: R, mut w: W, last: Arc<AtomicU64>) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            let _ = w.shutdown().await;
+            return Ok(());
+        }
+        w.write_all(&buf[..n]).await?;
+        last.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+async fn relay(cli: TcpStream, upstream: TunnelStream) -> Result<()> {
+    let (cr, cw) = tokio::io::split(cli);
+    let (ur, uw) = tokio::io::split(upstream);
+    let last = Arc::new(AtomicU64::new(now_ms()));
+    let mut c2u = tokio::spawn(copy_dir(cr, uw, last.clone()));
+    let mut u2c = tokio::spawn(copy_dir(ur, cw, last.clone()));
+    let mut c_done = false;
+    let mut u_done = false;
+    let idle_ms = IDLE_TIMEOUT.as_millis() as u64;
+    let res: Result<()> = loop {
+        if c_done && u_done { break Ok(()); }
+        // A blocked write is covered too: the watchdog future stays in the select.
+        let elapsed = now_ms().saturating_sub(last.load(Ordering::Relaxed));
+        let wait = Duration::from_millis(idle_ms.saturating_sub(elapsed));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {
+                if now_ms().saturating_sub(last.load(Ordering::Relaxed)) >= idle_ms { break Err(anyhow::anyhow!("idle timeout")); }
+            }
+            r = &mut c2u, if !c_done => {
+                c_done = true;
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break Err(e),
+                    Err(e) => break Err(anyhow::anyhow!("copy task failed: {e}")),
+                }
+            }
+            r = &mut u2c, if !u_done => {
+                u_done = true;
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break Err(e),
+                    Err(e) => break Err(anyhow::anyhow!("copy task failed: {e}")),
+                }
+            }
+        }
+    };
+    if !c_done { c2u.abort(); let _ = c2u.await; }
+    if !u_done { u2c.abort(); let _ = u2c.await; }
+    res
 }

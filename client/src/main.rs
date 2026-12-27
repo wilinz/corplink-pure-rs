@@ -38,16 +38,26 @@ async fn main() -> Result<()> {
 
     let tun = session.tunnel();
     let listen = socks5_listen.clone();
-    tokio::spawn(async move {
-        if let Err(e) = corplink_tunnel::socks5::serve_auth(tun, &listen, auth).await {
-            log::error!("socks5 server exited: {e:#}");
-        }
+    let server = tokio::spawn(async move {
+        corplink_tunnel::socks5::serve_auth(tun, &listen, auth).await
     });
 
-    wait_for_shutdown_signal().await;
-    log::info!("shutting down");
-    session.close().await;
-    Ok(())
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {
+            log::info!("shutting down");
+            session.close().await;
+            Ok(())
+        }
+        res = server => {
+            match res {
+                Ok(Err(e)) => log::error!("socks5 server exited: {e:#}"),
+                Err(e) => log::error!("socks5 server task failed: {e}"),
+                Ok(Ok(())) => log::error!("socks5 server exited unexpectedly"),
+            }
+            session.close().await;
+            anyhow::bail!("socks5 server stopped; exiting so the container restarts")
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() {

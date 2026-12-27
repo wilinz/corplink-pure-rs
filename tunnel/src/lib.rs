@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::task::{Context as TaskCtx, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -22,6 +23,13 @@ use device::VirtDevice;
 
 /// CorpLink/feilian replaces WireGuard's stock Noise handshake identifier.
 const CORPLINK_HANDSHAKE_IDENTIFIER: &[u8] = b"CorpLink v1 vpn@feilian-----------";
+
+/// A TCP connect through the tunnel must finish within this window.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A DNS lookup through the tunnel must finish within this window.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A socket with no inbound packets for this long is aborted; must exceed the SOCKS idle timeout.
+const SOCKET_TIMEOUT_SECS: u64 = 900;
 
 #[derive(serde::Deserialize, Clone)]
 pub struct WgConf {
@@ -69,7 +77,10 @@ impl Tunnel {
     pub async fn resolve(&self, name: &str) -> Result<Ipv4Addr> {
         let (tx, rx) = oneshot::channel();
         self.cmd.send(Cmd::Resolve { name: name.to_string(), resp: tx }).await.map_err(|_| anyhow::anyhow!("tunnel closed"))?;
-        rx.await.context("resolve dropped")?
+        match tokio::time::timeout(RESOLVE_TIMEOUT, rx).await {
+            Ok(r) => r.context("resolve dropped")?,
+            Err(_) => bail!("resolve {name} timed out"),
+        }
     }
 
     /// Convenience: resolve `host` (name or IPv4 literal) then connect to `host:port`.
@@ -82,14 +93,17 @@ impl Tunnel {
     pub async fn connect(&self, ip: Ipv4Addr, port: u16) -> Result<TunnelStream> {
         let (tx, rx) = oneshot::channel();
         self.cmd.send(Cmd::Connect { dst: (ip, port), resp: tx }).await.map_err(|_| anyhow::anyhow!("tunnel closed"))?;
-        rx.await.context("connect dropped")?
+        match tokio::time::timeout(CONNECT_TIMEOUT, rx).await {
+            Ok(r) => r.context("connect dropped")?,
+            Err(_) => bail!("connect {ip}:{port} timed out"),
+        }
     }
 }
 
 /// Duplex stream over the tunnel: implements AsyncRead + AsyncWrite.
 pub struct TunnelStream {
     read_rx: mpsc::Receiver<Vec<u8>>,
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     leftover: Vec<u8>,
     eof: bool,
 }
@@ -116,13 +130,20 @@ impl AsyncRead for TunnelStream {
 }
 impl AsyncWrite for TunnelStream {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        match self.write_tx.send(buf.to_vec()) {
+        let Some(tx) = self.write_tx.as_ref() else {
+            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "write half closed")));
+        };
+        match tx.send(buf.to_vec()) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(_) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tunnel closed"))),
         }
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> {
+        // Dropping the sender lets the event loop see `from_app` closed and send FIN.
+        self.write_tx.take();
+        Poll::Ready(Ok(()))
+    }
 }
 
 // ---- corplink TCP transport framing: u32-le length prefix + payload ----
@@ -135,7 +156,7 @@ fn frame(buf: &[u8]) -> Vec<u8> {
 
 struct Conn {
     handle: smoltcp::iface::SocketHandle,
-    to_app: mpsc::Sender<Vec<u8>>,           // event loop -> app (recv data)
+    to_app: Option<mpsc::Sender<Vec<u8>>>,   // event loop -> app (recv data); None = EOF
     from_app: mpsc::UnboundedReceiver<Vec<u8>>, // app -> event loop (send data)
     pending: VecDeque<Vec<u8>>,              // app bytes not yet accepted by socket
     resp: Option<oneshot::Sender<Result<TunnelStream>>>, // completed on TCP connect
@@ -240,13 +261,15 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
                         let handle = sockets.add(sock);
                         let remote = (IpAddress::Ipv4(Ipv4Address::from(dst.0)), dst.1);
                         let s = sockets.get_mut::<tcp::Socket>(handle);
+                        // Fallback for sockets whose peer goes silent (CONNECT/FIN retransmits).
+                        s.set_timeout(Some(smoltcp::time::Duration::from_secs(SOCKET_TIMEOUT_SECS)));
                         match s.connect(iface.context(), remote, local_port) {
                             Ok(()) => {
                                 let (to_app, read_rx) = mpsc::channel::<Vec<u8>>(256);
                                 let (write_tx, from_app) = mpsc::unbounded_channel::<Vec<u8>>();
-                                let stream = TunnelStream { read_rx, write_tx, leftover: Vec::new(), eof: false };
+                                let stream = TunnelStream { read_rx, write_tx: Some(write_tx), leftover: Vec::new(), eof: false };
                                 conns.push(Conn {
-                                    handle, to_app, from_app,
+                                    handle, to_app: Some(to_app), from_app,
                                     pending: VecDeque::new(),
                                     resp: Some(resp), stream: Some(stream), fin_sent: false,
                                 });
@@ -278,6 +301,7 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
                 }
             }
         }
+        pending_dns.retain(|(_, resp)| !resp.is_closed());
         pump(&mut sockets, &mut conns);
         // encapsulate outgoing IP packets
         while let Some(ip) = device.tx.pop_front() {
@@ -338,8 +362,15 @@ fn decap_all(tunn: &mut Tunn, pkt: &[u8], device: &mut VirtDevice, net_out: &mps
 
 // move data between smoltcp sockets and app channels; complete pending connects
 fn pump(sockets: &mut SocketSet, conns: &mut Vec<Conn>) {
+    let mut dead: Vec<smoltcp::iface::SocketHandle> = Vec::new();
     conns.retain_mut(|c| {
         let s = sockets.get_mut::<tcp::Socket>(c.handle);
+        // Caller gave up before the connect completed: drop the pending socket.
+        if c.resp.as_ref().is_some_and(|r| r.is_closed()) {
+            s.abort();
+            dead.push(c.handle);
+            return false;
+        }
         // hand out the stream once the TCP connection is established
         if c.resp.is_some() && s.may_send() {
             if let (Some(resp), Some(stream)) = (c.resp.take(), c.stream.take()) {
@@ -362,13 +393,25 @@ fn pump(sockets: &mut SocketSet, conns: &mut Vec<Conn>) {
             c.fin_sent = true;
         }
         // socket -> app
-        while s.can_recv() {
-            let mut tmp = vec![0u8; 32 * 1024];
-            match s.recv_slice(&mut tmp) {
-                Ok(n) if n > 0 => { tmp.truncate(n); let _ = c.to_app.try_send(tmp); }
-                _ => break,
+        if let Some(to_app) = c.to_app.as_ref() {
+            while s.can_recv() {
+                let mut tmp = vec![0u8; 32 * 1024];
+                match s.recv_slice(&mut tmp) {
+                    Ok(n) if n > 0 => { tmp.truncate(n); let _ = to_app.try_send(tmp); }
+                    _ => break,
+                }
             }
         }
-        !matches!(s.state(), tcp::State::Closed)
+        // Peer sent FIN and all buffered data was handed off: signal EOF to the app.
+        if c.to_app.is_some() && c.resp.is_none() && !s.may_recv() {
+            c.to_app = None;
+        }
+        if matches!(s.state(), tcp::State::Closed) {
+            dead.push(c.handle);
+            false
+        } else {
+            true
+        }
     });
+    for h in dead { sockets.remove(h); }
 }
