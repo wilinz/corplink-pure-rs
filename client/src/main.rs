@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
     }
 
     let tun = session.tunnel();
+    let tun_watch = tun.clone();
     let listen = socks5_listen.clone();
     let server = tokio::spawn(async move {
         corplink_tunnel::socks5::serve_auth(tun, &listen, auth).await
@@ -47,6 +48,11 @@ async fn main() -> Result<()> {
             log::info!("shutting down");
             session.close().await;
             Ok(())
+        }
+        _ = tun_watch.closed() => {
+            log::error!("tunnel event loop stopped");
+            session.close().await;
+            anyhow::bail!("tunnel stopped; exiting so the container restarts")
         }
         res = server => {
             match res {

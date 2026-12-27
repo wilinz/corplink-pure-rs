@@ -9,13 +9,16 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::task::{Context as TaskCtx, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::oneshot;
 
 mod device;
 pub mod socks5;
@@ -30,6 +33,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A socket with no inbound packets for this long is aborted; must exceed the SOCKS idle timeout.
 const SOCKET_TIMEOUT_SECS: u64 = 900;
+/// Per-connection queue depth in messages for each direction (backpressure bound).
+const APP_QUEUE_MSGS: usize = 8;
+/// Max bytes queued inside the event loop waiting to be sent on one socket.
+const PENDING_BYTES_LIMIT: usize = 256 * 1024;
+/// Outbound WG packet queue (to the transport writer task); full means the transport stalled.
+const WG_QUEUE_MSGS: usize = 1024;
 
 #[derive(serde::Deserialize, Clone)]
 pub struct WgConf {
@@ -98,12 +107,18 @@ impl Tunnel {
             Err(_) => bail!("connect {ip}:{port} timed out"),
         }
     }
+
+    /// Resolves when the tunnel event loop has stopped.
+    pub async fn closed(&self) {
+        self.cmd.closed().await;
+    }
 }
 
 /// Duplex stream over the tunnel: implements AsyncRead + AsyncWrite.
 pub struct TunnelStream {
     read_rx: mpsc::Receiver<Vec<u8>>,
-    write_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    write_tx: Option<mpsc::Sender<Vec<u8>>>,
+    reserve: Option<Pin<Box<dyn Future<Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>> + Send>>>,
     leftover: Vec<u8>,
     eof: bool,
 }
@@ -129,19 +144,45 @@ impl AsyncRead for TunnelStream {
     }
 }
 impl AsyncWrite for TunnelStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        let Some(tx) = self.write_tx.as_ref() else {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.write_tx.is_none() {
             return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "write half closed")));
-        };
-        match tx.send(buf.to_vec()) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tunnel closed"))),
+        }
+        if self.reserve.is_none() {
+            let sent = match self.write_tx.as_ref().unwrap().try_reserve() {
+                Ok(permit) => { permit.send(buf.to_vec()); true }
+                Err(TrySendError::Closed(())) => {
+                    return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tunnel closed")));
+                }
+                Err(TrySendError::Full(())) => false,
+            };
+            if sent {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let tx = self.write_tx.as_ref().unwrap().clone();
+            self.reserve = Some(Box::pin(tx.reserve_owned()));
+        }
+        match self.reserve.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                self.reserve = None;
+                permit.send(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Err(_)) => {
+                self.reserve = None;
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "tunnel closed")))
+            }
         }
     }
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskCtx<'_>) -> Poll<std::io::Result<()>> {
         // Dropping the sender lets the event loop see `from_app` closed and send FIN.
         self.write_tx.take();
+        self.reserve = None;
         Poll::Ready(Ok(()))
     }
 }
@@ -157,8 +198,9 @@ fn frame(buf: &[u8]) -> Vec<u8> {
 struct Conn {
     handle: smoltcp::iface::SocketHandle,
     to_app: Option<mpsc::Sender<Vec<u8>>>,   // event loop -> app (recv data); None = EOF
-    from_app: mpsc::UnboundedReceiver<Vec<u8>>, // app -> event loop (send data)
+    from_app: mpsc::Receiver<Vec<u8>>,       // app -> event loop (send data)
     pending: VecDeque<Vec<u8>>,              // app bytes not yet accepted by socket
+    pending_bytes: usize,
     resp: Option<oneshot::Sender<Result<TunnelStream>>>, // completed on TCP connect
     stream: Option<TunnelStream>,            // pre-built, handed out on connect
     fin_sent: bool,
@@ -187,8 +229,8 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
     let (mut rd, mut wr) = tcp.into_split();
 
     // writer task
-    let (net_out_tx, mut net_out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
+    let (net_out_tx, mut net_out_rx) = mpsc::channel::<Vec<u8>>(WG_QUEUE_MSGS);
+    let mut wr_task = tokio::spawn(async move {
         while let Some(pkt) = net_out_rx.recv().await {
             if wr.write_all(&frame(&pkt)).await.is_err() { break; }
         }
@@ -230,15 +272,19 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
     let mut next_port: u16 = 0;
 
     // kick handshake
-    if let TunnResult::WriteToNetwork(p) = tunn.encapsulate(&[], &mut buf) { let _ = net_out_tx.send(p.to_vec()); }
+    if let TunnResult::WriteToNetwork(p) = tunn.encapsulate(&[], &mut buf) { send_wg(&net_out_tx, p)?; }
     let _ = ready.send(Ok(()));
 
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
     loop {
         tokio::select! {
-            Some(pkt) = wg_in_rx.recv() => {
-                decap_all(&mut tunn, &pkt, &mut device, &net_out_tx);
+            pkt = wg_in_rx.recv() => {
+                match pkt {
+                    Some(pkt) => decap_all(&mut tunn, &pkt, &mut device, &net_out_tx)?,
+                    None => bail!("wg transport closed"),
+                }
             }
+            _ = &mut wr_task => bail!("wg transport writer stopped"),
             _ = tick.tick() => {}
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
@@ -265,12 +311,12 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
                         s.set_timeout(Some(smoltcp::time::Duration::from_secs(SOCKET_TIMEOUT_SECS)));
                         match s.connect(iface.context(), remote, local_port) {
                             Ok(()) => {
-                                let (to_app, read_rx) = mpsc::channel::<Vec<u8>>(256);
-                                let (write_tx, from_app) = mpsc::unbounded_channel::<Vec<u8>>();
-                                let stream = TunnelStream { read_rx, write_tx: Some(write_tx), leftover: Vec::new(), eof: false };
+                                let (to_app, read_rx) = mpsc::channel::<Vec<u8>>(APP_QUEUE_MSGS);
+                                let (write_tx, from_app) = mpsc::channel::<Vec<u8>>(APP_QUEUE_MSGS);
+                                let stream = TunnelStream { read_rx, write_tx: Some(write_tx), reserve: None, leftover: Vec::new(), eof: false };
                                 conns.push(Conn {
                                     handle, to_app: Some(to_app), from_app,
-                                    pending: VecDeque::new(),
+                                    pending: VecDeque::new(), pending_bytes: 0,
                                     resp: Some(resp), stream: Some(stream), fin_sent: false,
                                 });
                             }
@@ -284,7 +330,7 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
         // update timers (keepalive / rehandshake)
         loop {
             match tunn.update_timers(&mut buf) {
-                TunnResult::WriteToNetwork(p) => { let _ = net_out_tx.send(p.to_vec()); }
+                TunnResult::WriteToNetwork(p) => { send_wg(&net_out_tx, p)?; }
                 _ => break,
             }
         }
@@ -305,7 +351,7 @@ async fn run_tunnel(conf: WgConf, mut cmd_rx: mpsc::Receiver<Cmd>, ready: onesho
         pump(&mut sockets, &mut conns);
         // encapsulate outgoing IP packets
         while let Some(ip) = device.tx.pop_front() {
-            if let TunnResult::WriteToNetwork(p) = tunn.encapsulate(&ip, &mut buf) { let _ = net_out_tx.send(p.to_vec()); }
+            if let TunnResult::WriteToNetwork(p) = tunn.encapsulate(&ip, &mut buf) { send_wg(&net_out_tx, p)?; }
         }
     }
 }
@@ -344,20 +390,29 @@ fn parse_dns_a(resp: &[u8]) -> Option<(u16, Option<Ipv4Addr>)> {
     Some((id, None))
 }
 
+/// Hand one packet to the transport writer; a full queue means the WG TCP link stalled.
+fn send_wg(net_out: &mpsc::Sender<Vec<u8>>, pkt: &[u8]) -> Result<()> {
+    if net_out.try_send(pkt.to_vec()).is_err() {
+        bail!("wg transport queue full or closed");
+    }
+    Ok(())
+}
+
 // boringtun decapsulate loop
-fn decap_all(tunn: &mut Tunn, pkt: &[u8], device: &mut VirtDevice, net_out: &mpsc::UnboundedSender<Vec<u8>>) {
+fn decap_all(tunn: &mut Tunn, pkt: &[u8], device: &mut VirtDevice, net_out: &mpsc::Sender<Vec<u8>>) -> Result<()> {
     let mut scratch = vec![0u8; 65535];
     let mut input: Vec<u8> = pkt.to_vec();
     loop {
         let r = tunn.decapsulate(None, &input, &mut scratch);
         match r {
-            TunnResult::WriteToNetwork(p) => { let _ = net_out.send(p.to_vec()); input = Vec::new(); }
+            TunnResult::WriteToNetwork(p) => { send_wg(net_out, p)?; input = Vec::new(); }
             TunnResult::WriteToTunnelV4(ip, _) => { device.rx.push_back(ip.to_vec()); input = Vec::new(); }
             TunnResult::WriteToTunnelV6(ip, _) => { device.rx.push_back(ip.to_vec()); input = Vec::new(); }
             TunnResult::Done => break,
             TunnResult::Err(_) => break,
         }
     }
+    Ok(())
 }
 
 // move data between smoltcp sockets and app channels; complete pending connects
@@ -377,27 +432,32 @@ fn pump(sockets: &mut SocketSet, conns: &mut Vec<Conn>) {
                 let _ = resp.send(Ok(stream));
             }
         }
-        // app -> socket
-        while let Ok(data) = c.from_app.try_recv() { c.pending.push_back(data); }
+        // app -> socket; stop draining when the pending queue is already large (backpressure)
+        while c.pending_bytes < PENDING_BYTES_LIMIT {
+            match c.from_app.try_recv() {
+                Ok(data) => { c.pending_bytes += data.len(); c.pending.push_back(data); }
+                Err(_) => break,
+            }
+        }
         while let Some(front) = c.pending.front_mut() {
             if !s.can_send() { break; }
             match s.send_slice(front) {
-                Ok(n) if n == front.len() => { c.pending.pop_front(); }
-                Ok(n) if n > 0 => { front.drain(..n); break; }
+                Ok(n) if n == front.len() => { c.pending_bytes -= n; c.pending.pop_front(); }
+                Ok(n) if n > 0 => { front.drain(..n); c.pending_bytes -= n; break; }
                 _ => break,
             }
         }
         // if app closed its write end and everything flushed, send FIN
-        if !c.fin_sent && c.pending.is_empty() && c.from_app.is_closed() && c.resp.is_none() {
+        if !c.fin_sent && c.pending.is_empty() && c.from_app.is_closed() && c.from_app.is_empty() && c.resp.is_none() {
             s.close();
             c.fin_sent = true;
         }
-        // socket -> app
+        // socket -> app; leave data in smoltcp rx buffer when the app is slow (backpressure)
         if let Some(to_app) = c.to_app.as_ref() {
-            while s.can_recv() {
+            while to_app.capacity() > 0 && s.can_recv() {
                 let mut tmp = vec![0u8; 32 * 1024];
                 match s.recv_slice(&mut tmp) {
-                    Ok(n) if n > 0 => { tmp.truncate(n); let _ = to_app.try_send(tmp); }
+                    Ok(n) if n > 0 => { tmp.truncate(n); if to_app.try_send(tmp).is_err() { break; } }
                     _ => break,
                 }
             }
